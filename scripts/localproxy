@@ -1,0 +1,233 @@
+#!/bin/bash
+# LocalProxy Mac helper: point the system proxy of the current network (Wi-Fi / hotspot) at LocalProxy on the iPhone.
+#
+#   localproxy pac  [host[:port]]   Recommended: use auto-configuration (PAC); the system goes direct if the iPhone is unreachable
+#   localproxy on   [host[:port]]   Manual proxy: point HTTP, HTTPS and SOCKS at the iPhone
+#   localproxy off                  Turn off all of the above proxy settings
+#   localproxy status               Show current settings and test whether the iPhone proxy is reachable
+#   localproxy tun  [host[:port]]   Full-traffic mode: a virtual interface carries all of the Mac's IPv4 traffic (needs sudo and tun2proxy)
+#   eval "$(localproxy env)"        Set http_proxy / https_proxy / all_proxy in the current shell
+#   eval "$(localproxy env-off)"    Clear the proxy environment variables in the current shell
+#
+# Without a host, the current default gateway is used (172.20.10.1 on an iPhone hotspot); the default port is 1082.
+# If authentication is enabled in the app, set LOCALPROXY_USER and LOCALPROXY_PASS (used by on / env / tun).
+# With LOCALPROXY_DRY_RUN=1, only print the commands that would run; change nothing.
+set -euo pipefail
+
+DEFAULT_PORT=1082
+
+die() { echo "localproxy: $*" >&2; exit 1; }
+
+run() {
+    if [[ "${LOCALPROXY_DRY_RUN:-}" == 1 ]]; then
+        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+    else
+        "$@" || die "Command failed: $* (changing the system proxy may need administrator privileges; try again with sudo)"
+    fi
+}
+
+# Parse "host[:port]", defaulting to the default gateway and 1082
+resolve_target() {
+    local arg="${1:-}" host port
+    if [[ -z "$arg" ]]; then
+        host=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+        [[ -n "$host" ]] || die "No default gateway found; specify the iPhone address manually, e.g. localproxy pac 172.20.10.1"
+        port=$DEFAULT_PORT
+    elif [[ "$arg" == *:* ]]; then
+        host=${arg%:*}; port=${arg##*:}
+    else
+        host=$arg; port=$DEFAULT_PORT
+    fi
+    [[ "$port" =~ ^[0-9]+$ ]] && (( port > 0 && port < 65536 )) || die "Invalid port: $port"
+    [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || die "Invalid host: $host"
+    TARGET_HOST=$host; TARGET_PORT=$port
+}
+
+# Name of the "network service" (e.g. Wi-Fi) for the default route's interface
+current_service() {
+    local device
+    device=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+    [[ -n "$device" ]] || die "No default network connection"
+    networksetup -listnetworkserviceorder | awk -v dev="$device" '
+        /^\([0-9*]+\)/ { sub(/^\([0-9*]+\) /, ""); name = $0 }
+        /Device: / { if (index($0, "Device: " dev ")") > 0) { print name; exit } }'
+}
+
+need_service() {
+    SERVICE=$(current_service)
+    [[ -n "${SERVICE}" ]] || die "No network service found for the current interface"
+}
+
+disable_manual() {
+    run networksetup -setwebproxystate "${SERVICE}" off
+    run networksetup -setsecurewebproxystate "${SERVICE}" off
+    run networksetup -setsocksfirewallproxystate "${SERVICE}" off
+}
+
+cmd_pac() {
+    resolve_target "${1:-}"; need_service
+    local url="http://${TARGET_HOST}:${TARGET_PORT}/proxy.pac"
+    disable_manual
+    run networksetup -setautoproxyurl "${SERVICE}" "${url}"
+    run networksetup -setautoproxystate "${SERVICE}" on
+    echo "Enabled auto proxy for \"${SERVICE}\": ${url}"
+}
+
+# Percent-encode the username/password per URL rules (byte by byte, so non-ASCII characters work)
+urlencode() {
+    local LC_ALL=C out="" b
+    for b in $(printf '%s' "$1" | od -An -v -tx1); do
+        case "$b" in
+            3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]|2d|2e|5f|7e) out+=$(printf "\\x$b") ;;
+            *) out+="%$(printf '%s' "$b" | tr 'a-f' 'A-F')" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Prints "user:pass@" (encoded) when credentials are set, otherwise nothing
+credential_prefix() {
+    if [[ -n "${LOCALPROXY_USER:-}" ]]; then
+        printf '%s:%s@' "$(urlencode "$LOCALPROXY_USER")" "$(urlencode "${LOCALPROXY_PASS:-}")"
+    fi
+}
+
+cmd_on() {
+    resolve_target "${1:-}"; need_service
+    local auth=()
+    if [[ -n "${LOCALPROXY_USER:-}" ]]; then auth=(on "$LOCALPROXY_USER" "${LOCALPROXY_PASS:-}"); fi
+    run networksetup -setautoproxystate "${SERVICE}" off
+    run networksetup -setwebproxy "${SERVICE}" "${TARGET_HOST}" "${TARGET_PORT}" ${auth[@]+"${auth[@]}"}
+    run networksetup -setsecurewebproxy "${SERVICE}" "${TARGET_HOST}" "${TARGET_PORT}" ${auth[@]+"${auth[@]}"}
+    run networksetup -setsocksfirewallproxy "${SERVICE}" "${TARGET_HOST}" "${TARGET_PORT}" ${auth[@]+"${auth[@]}"}
+    echo "Enabled manual proxy for \"${SERVICE}\": ${TARGET_HOST}:${TARGET_PORT} (HTTP / HTTPS / SOCKS)"
+}
+
+cmd_off() {
+    need_service
+    disable_manual
+    run networksetup -setautoproxystate "${SERVICE}" off
+    echo "Turned off all proxy settings for \"${SERVICE}\""
+}
+
+cmd_status() {
+    need_service
+    echo "Network service: ${SERVICE}"
+    echo "--- Auto proxy (PAC)"; networksetup -getautoproxyurl "${SERVICE}"
+    echo "--- HTTP";  networksetup -getwebproxy "${SERVICE}" | grep -E '^(Enabled|Server|Port):'
+    echo "--- HTTPS"; networksetup -getsecurewebproxy "${SERVICE}" | grep -E '^(Enabled|Server|Port):'
+    echo "--- SOCKS"; networksetup -getsocksfirewallproxy "${SERVICE}" | grep -E '^(Enabled|Server|Port):'
+    resolve_target "${1:-}"
+    if curl -s -m 3 -o /dev/null "http://${TARGET_HOST}:${TARGET_PORT}/proxy.pac"; then
+        echo "iPhone proxy reachable: ${TARGET_HOST}:${TARGET_PORT}"
+    else
+        echo "iPhone proxy unreachable: ${TARGET_HOST}:${TARGET_PORT} (app not started or not on the hotspot)"
+    fi
+}
+
+cmd_env() {
+    resolve_target "${1:-}"
+    local cred; cred=$(credential_prefix)
+    local http="http://${cred}${TARGET_HOST}:${TARGET_PORT}" socks="socks5h://${cred}${TARGET_HOST}:${TARGET_PORT}"
+    echo "export http_proxy=$http https_proxy=$http all_proxy=$socks HTTP_PROXY=$http HTTPS_PROXY=$http ALL_PROXY=$socks"
+    echo "export no_proxy=localhost,127.0.0.1,::1,.local NO_PROXY=localhost,127.0.0.1,::1,.local"
+}
+
+# Full-traffic mode. To avoid breaking the system network, tun2proxy's --setup is not used (it deletes the default route and changes DNS,
+# and can't restore them if the process is killed). Instead only two routes more specific than the default are added, 0.0.0.0/1 and 128.0.0.0/1:
+# as soon as the virtual interface disappears the kernel deletes them and the network is back to normal. Also:
+# - before starting, make sure the iPhone is on a directly connected subnet, otherwise the proxy's own traffic would be captured by the virtual interface and loop;
+# - a watchdog process stops tun2proxy if the script dies unexpectedly;
+# - exit after the iPhone is unreachable 3 times in a row, so the Mac isn't left offline when the iPhone drops.
+cmd_tun() {
+    resolve_target "${1:-}"
+    local bin
+    bin=$(command -v tun2proxy-bin || true)
+    [[ -n "$bin" || ! -x "$HOME/.cargo/bin/tun2proxy-bin" ]] || bin="$HOME/.cargo/bin/tun2proxy-bin"
+    if [[ -z "$bin" && -n "${SUDO_USER:-}" ]]; then
+        local home; home=$(eval echo "~${SUDO_USER}")
+        [[ -x "$home/.cargo/bin/tun2proxy-bin" ]] && bin="$home/.cargo/bin/tun2proxy-bin"
+    fi
+    [[ -n "$bin" ]] || die "tun2proxy-bin not found; install it first: cargo install tun2proxy"
+
+    local route_info
+    route_info=$(route -n get "${TARGET_HOST}" 2>/dev/null) || die "No route to ${TARGET_HOST}"
+    if grep -q 'interface: utun' <<<"$route_info" || grep -q 'GATEWAY' <<<"$route_info"; then
+        die "${TARGET_HOST} is not on a directly connected subnet (it is reached via a gateway or VPN), so full-traffic mode would create a routing loop. Connect to the iPhone hotspot or the same Wi-Fi as the iPhone and try again"
+    fi
+
+    if [[ "${LOCALPROXY_DRY_RUN:-}" != 1 ]]; then
+        curl -s -m 3 -o /dev/null "http://${TARGET_HOST}:${TARGET_PORT}/proxy.pac" \
+            || die "iPhone proxy unreachable: ${TARGET_HOST}:${TARGET_PORT} (app not started or not on the hotspot)"
+        if [[ $EUID -ne 0 ]]; then
+            echo "Full-traffic mode needs administrator privileges; re-running with sudo…"
+            # Credentials are passed via environment variables so they don't appear in process arguments
+            export LOCALPROXY_USER="${LOCALPROXY_USER:-}" LOCALPROXY_PASS="${LOCALPROXY_PASS:-}"
+            exec sudo --preserve-env=LOCALPROXY_USER,LOCALPROXY_PASS "$0" tun "${TARGET_HOST}:${TARGET_PORT}"
+        fi
+    fi
+
+    # Find an unused utun name
+    local tun="" n
+    for n in $(seq 100 199); do
+        if ! ifconfig "utun$n" >/dev/null 2>&1; then tun="utun$n"; break; fi
+    done
+    [[ -n "$tun" ]] || die "No free utun device name found"
+
+    if [[ "${LOCALPROXY_DRY_RUN:-}" == 1 ]]; then
+        run "$bin" --tun "$tun" --proxy "socks5://$( [[ -n "${LOCALPROXY_USER:-}" ]] && echo '<credentials>@')${TARGET_HOST}:${TARGET_PORT}" --dns direct --tcp-mss 1460 --verbosity warn
+        run route -q -n add -net 0.0.0.0/1 -interface "$tun"
+        run route -q -n add -net 128.0.0.0/1 -interface "$tun"
+        return
+    fi
+
+    # Note: tun2proxy only accepts the proxy address as a command-line argument, so with authentication the credentials appear in its process arguments
+    "$bin" --tun "$tun" --proxy "socks5://$(credential_prefix)${TARGET_HOST}:${TARGET_PORT}" --dns direct --tcp-mss 1460 --verbosity warn &
+    TUN_PID=$!
+    # Watchdog: stops tun2proxy if this script is killed (in which case the trap doesn't run)
+    ( while kill -0 $$ 2>/dev/null; do sleep 1; done; kill "$TUN_PID" 2>/dev/null ) &
+    trap 'kill "$TUN_PID" 2>/dev/null; wait "$TUN_PID" 2>/dev/null; echo; echo "Full-traffic mode stopped; network restored"' EXIT
+    trap 'exit 0' INT TERM
+
+    local i
+    for i in $(seq 1 50); do
+        ifconfig "$tun" >/dev/null 2>&1 && break
+        kill -0 "$TUN_PID" 2>/dev/null || die "tun2proxy failed to start"
+        sleep 0.1
+    done
+    ifconfig "$tun" >/dev/null 2>&1 || die "Virtual interface $tun was not created"
+    route -q -n add -net 0.0.0.0/1 -interface "$tun" >/dev/null
+    route -q -n add -net 128.0.0.0/1 -interface "$tun" >/dev/null
+
+    echo "Full-traffic mode on: the Mac's IPv4 traffic goes through $tun to ${TARGET_HOST}:${TARGET_PORT}"
+    echo "IPv6 traffic does not go through the proxy. Press Ctrl+C to stop."
+
+    # Health check: traffic to the iPhone itself uses the directly connected subnet, not the virtual interface
+    local failures=0
+    while kill -0 "$TUN_PID" 2>/dev/null; do
+        sleep 5
+        if curl -s -m 3 -o /dev/null "http://${TARGET_HOST}:${TARGET_PORT}/proxy.pac"; then
+            failures=0
+        elif (( ++failures >= 3 )); then
+            echo "iPhone proxy unreachable 3 times in a row; leaving full-traffic mode" >&2
+            exit 1
+        fi
+    done
+    echo "tun2proxy exited" >&2
+    exit 1
+}
+
+cmd_env_off() {
+    echo "unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY"
+}
+
+case "${1:-}" in
+    pac) shift; cmd_pac "$@" ;;
+    on) shift; cmd_on "$@" ;;
+    off) cmd_off ;;
+    status) shift; cmd_status "$@" ;;
+    tun) shift; cmd_tun "$@" ;;
+    env) shift; cmd_env "$@" ;;
+    env-off) cmd_env_off ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
